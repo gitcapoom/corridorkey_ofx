@@ -90,8 +90,12 @@ public:
     void close();
     bool isOpen() const { return m_ptr != nullptr; }
 
-    void writeFrame(int width, int height, int channels, const float* data);
+    // Both return false rather than running past the end of the mapping.
+    bool writeFrame(int width, int height, int channels, const float* data);
     bool readFrame(int& width, int& height, int& channels, std::vector<float>& data);
+
+    // Usable payload bytes, excluding the frame header.
+    size_t capacityBytes() const;
 
     void* ptr() const { return m_ptr; }
 
@@ -131,7 +135,8 @@ public:
         int width, int height,
         const ProcessFrameParams& params,
         const float* alphaHint = nullptr,  // optional external alpha hint
-        float* outputRGBA = nullptr        // output buffer (caller-allocated)
+        float* outputRGBA = nullptr,       // output buffer (caller-allocated)
+        size_t outputCapacityFloats = 0    // size of outputRGBA, in floats
     );
 
     // Request model loading

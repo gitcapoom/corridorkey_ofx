@@ -57,6 +57,18 @@ if(WIN32)
     )
 endif()
 
+# Statically link the MSVC runtime.
+# Windows resolves a plugin's imports using the HOST process's directory first,
+# and Nuke ships its own MSVCP140.dll (14.36) next to Nuke.exe. Linking the CRT
+# dynamically therefore binds us to whatever runtime the host carries -- and
+# running toolset-14.44 code against a 14.36 runtime is the unsupported
+# direction, which faults inside MSVCP140.dll. Static CRT drops the dependency
+# entirely so the plugin behaves identically in Nuke, Resolve and Fusion.
+if(MSVC)
+    set_property(TARGET CorridorKeyForResolve PROPERTY
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
 # Install to OFX bundle structure
 set(OFX_BUNDLE_DIR "${CMAKE_BINARY_DIR}/CorridorKeyForResolve.ofx.bundle/Contents")
 add_custom_command(TARGET CorridorKeyForResolve POST_BUILD

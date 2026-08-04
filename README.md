@@ -1,8 +1,10 @@
-# CorridorKey for Resolve (Windows)
+# CorridorKey for Resolve & Nuke (Windows)
 
-An OFX plugin that brings [CorridorKey](https://github.com/nikopueringer/CorridorKey) — Corridor Digital's AI-powered green screen keyer — into DaVinci Resolve 20 as a native plugin.
+An OFX plugin that brings [CorridorKey](https://github.com/nikopueringer/CorridorKey) — Corridor Digital's AI-powered green screen keyer — into DaVinci Resolve 20 and Nuke 15 as a native plugin.
 
 > **Note:** This is a Windows-only release. The plugin uses Windows-specific APIs (named pipes, shared memory via `CreateFileMapping`) for IPC between the C++ plugin and Python backend.
+
+> **Bundle name:** the bundle and plugin identifier remain `CorridorKeyForResolve` / `com.corridordigital.corridorkey` regardless of host, so existing installs and projects keep working.
 
 CorridorKey produces physically accurate foreground color unmixing with clean linear alpha channels. This plugin wraps the full inference engine, delivering a native Resolve experience backed by PyTorch on your GPU.
 
@@ -20,7 +22,7 @@ The backend auto-launches when you first apply the plugin in Resolve — no manu
 ## Requirements
 
 - Windows 10/11
-- DaVinci Resolve 20 (Free or Studio)
+- An OFX host — DaVinci Resolve 20 (Free or Studio) or Nuke 15
 - NVIDIA GPU with CUDA support (tested on RTX 4090)
 - Python 3.13 (3.14+ lacks PyTorch wheels)
 - Visual Studio 2022 Build Tools (only if building from source)
@@ -45,6 +47,27 @@ cmake --build build --config Release
 ```
 
 Then run `install.bat` or `python backend/install.py` to set up the backend.
+
+> **Do not remove the static CRT setting.** `CMakeLists.txt` links the MSVC runtime statically via `MSVC_RUNTIME_LIBRARY "MultiThreaded"`. This is required, not a preference — see [Host Compatibility](#host-compatibility). A dynamically linked build will crash any host that ships its own `MSVCP140.dll`. You can verify a build with:
+>
+> ```bash
+> dumpbin /dependents build/Release/CorridorKeyForResolve.ofx
+> ```
+>
+> A correct build lists **only** `KERNEL32.dll`. If you see `MSVCP140.dll` or `VCRUNTIME140.dll`, the setting was lost.
+
+## Host Compatibility
+
+The plugin links the MSVC C++ runtime **statically**. This matters because Windows resolves a plugin's DLL imports using the *host process's* directory before `System32`, and some hosts ship their own copy of the runtime:
+
+| Host | Ships `MSVCP140.dll`? | Effect on a dynamically linked build |
+|------|----------------------|--------------------------------------|
+| DaVinci Resolve 20 | No | Picks up `System32` — works |
+| Nuke 15.0v3 | Yes, 14.36.32532 | Binds to Nuke's older runtime — **crashes** |
+
+Because the MSVC STL guarantees backward compatibility only, a plugin compiled with a newer toolset (e.g. 14.44) running against an older runtime (14.36) is the unsupported direction. It faults with an access violation inside `MSVCP140.dll` during the first render — before the plugin ever contacts the Python backend, so the backend log shows no client connection and there is no error dialog.
+
+Static linking removes the dependency entirely, making the plugin behave identically in any OFX host.
 
 ### Dependencies Installed
 
@@ -72,6 +95,15 @@ Then run `install.bat` or `python backend/install.py` to set up the backend.
 2. Add a CorridorKey node from the OFX tools
 3. Connect your MediaIn to the Source input
 4. Optionally connect an external mask to the AlphaHint input
+
+### Nuke
+
+1. Add a **CorridorKey** node from the node graph (menu group *Corridor Digital*)
+2. Connect your green screen plate to the `Source` input
+3. Optionally connect a mask to the `Alpha Hint` input and set **Mode** to External
+4. The plugin auto-launches the backend on first use
+
+> **Frame size:** Nuke hands the plugin full-resolution frames rather than timeline-resolution ones, so plates above 4096×4096 need a Reformat ahead of the node. See [Maximum Frame Size](#maximum-frame-size).
 
 ### Input Pins (Color Page)
 
@@ -166,7 +198,13 @@ Install or update Triton:
 Ensure the Triton version is compatible with your PyTorch version.
 
 ### Slow first frame (~60s)
-This is normal — `torch.compile` is generating optimized CUDA kernels for your GPU. This only happens once per backend launch and is cached by PyTorch.
+This is normal — `torch.compile` is generating optimized CUDA kernels for your GPU. This only happens once per backend launch and is cached by PyTorch. Note the backend shuts down when the last plugin instance is destroyed, so each new host session pays the model-load and warmup cost again.
+
+### Host crashes instantly on first render
+The plugin was built with a dynamically linked MSVC runtime and the host ships its own older `MSVCP140.dll`. Rebuild with the static CRT setting intact and confirm with `dumpbin /dependents` that only `KERNEL32.dll` is listed. See [Host Compatibility](#host-compatibility).
+
+### "Frame is too large for the CorridorKey shared memory buffer"
+The frame exceeds the 16.7M pixel budget. Add a Reformat (Nuke) or reduce timeline resolution (Resolve) to bring it under 4096×4096 equivalent, or raise the limit in both `IPCClient.h` and `ipc_protocol.py`. See [Maximum Frame Size](#maximum-frame-size).
 
 ## IPC Protocol
 
@@ -175,7 +213,21 @@ Communication between the C++ plugin and Python backend:
 - **Named pipe**: `\\.\pipe\CorridorKeyForResolve` (JSON control messages)
 - **Shared memory**: `CorridorKeyForResolve_Input`, `_Output`, `_AlphaHint` (float32 RGBA frames)
 - **Frame header**: 16 bytes (width u32 + height u32 + channels u32 + reserved u32)
-- **Max frame size**: 4096×4096 (configurable)
+- **Max frame size**: 4096×4096 — see below
+
+### Maximum Frame Size
+
+The three shared memory regions are allocated at a fixed size, set by `MAX_FRAME_WIDTH`/`MAX_FRAME_HEIGHT` in both `plugin/src/IPCClient.h` and `backend/ipc_protocol.py`. The two **must** be kept in sync.
+
+```
+4096 × 4096 × 4 channels × 4 bytes (float32) = 268,435,456 bytes (256 MiB)
+```
+
+The limit is a **total pixel budget**, not a per-dimension one: any frame where `width × height ≤ 16,777,216` fits. A 5674×3192 plate is 18.1M pixels and does *not* fit, despite neither dimension exceeding 4096.
+
+Oversized frames are rejected cleanly — the plugin reports the required versus available size and passes the source through unmodified. Earlier versions wrote past the end of the mapping, which terminated the host process instantly with no error.
+
+This mainly affects Nuke, which delivers full-resolution frames. Resolve delivers frames at timeline resolution, so a 4K or smaller timeline never approaches the limit.
 
 ## License
 
