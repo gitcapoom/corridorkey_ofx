@@ -61,9 +61,22 @@ void SharedMemoryRegion::close()
     }
 }
 
-void SharedMemoryRegion::writeFrame(int width, int height, int channels, const float* data)
+size_t SharedMemoryRegion::capacityBytes() const
 {
-    if (!m_ptr) return;
+    return m_size > sizeof(FrameHeader) ? m_size - sizeof(FrameHeader) : 0;
+}
+
+bool SharedMemoryRegion::writeFrame(int width, int height, int channels, const float* data)
+{
+    if (!m_ptr || !data) return false;
+    if (width <= 0 || height <= 0 || channels <= 0) return false;
+
+    const size_t pixelBytes = (size_t)width * height * channels * sizeof(float);
+    if (pixelBytes > capacityBytes()) {
+        // The mapping is a fixed size. Refuse the frame instead of writing
+        // past the end of it, which would take the host process down.
+        return false;
+    }
 
     // Write header
     FrameHeader header;
@@ -76,8 +89,8 @@ void SharedMemoryRegion::writeFrame(int width, int height, int channels, const f
     std::memcpy(dst, &header, sizeof(FrameHeader));
 
     // Write pixel data
-    size_t pixelBytes = (size_t)width * height * channels * sizeof(float);
     std::memcpy(dst + sizeof(FrameHeader), data, pixelBytes);
+    return true;
 }
 
 bool SharedMemoryRegion::readFrame(int& width, int& height, int& channels, std::vector<float>& data)
@@ -88,13 +101,21 @@ bool SharedMemoryRegion::readFrame(int& width, int& height, int& channels, std::
     FrameHeader header;
     std::memcpy(&header, src, sizeof(FrameHeader));
 
-    width = (int)header.width;
-    height = (int)header.height;
-    channels = (int)header.channels;
+    // The header is written by the other process; treat it as untrusted.
+    const uint64_t w = header.width;
+    const uint64_t h = header.height;
+    const uint64_t c = header.channels;
+    if (w == 0 || h == 0 || c == 0) return false;
 
-    size_t pixelCount = (size_t)width * height * channels;
-    data.resize(pixelCount);
-    std::memcpy(data.data(), src + sizeof(FrameHeader), pixelCount * sizeof(float));
+    const uint64_t pixelCount = w * h * c;
+    if (pixelCount * sizeof(float) > (uint64_t)capacityBytes()) return false;
+
+    width = (int)w;
+    height = (int)h;
+    channels = (int)c;
+
+    data.resize((size_t)pixelCount);
+    std::memcpy(data.data(), src + sizeof(FrameHeader), (size_t)pixelCount * sizeof(float));
 
     return true;
 }
@@ -196,7 +217,8 @@ FrameResult IPCClient::processFrame(
     int width, int height,
     const ProcessFrameParams& params,
     const float* alphaHint,
-    float* outputRGBA)
+    float* outputRGBA,
+    size_t outputCapacityFloats)
 {
     FrameResult result;
 
@@ -206,11 +228,21 @@ FrameResult IPCClient::processFrame(
     }
 
     // Write input frame to shared memory
-    m_shmInput.writeFrame(width, height, 4, inputRGBA);
+    if (!m_shmInput.writeFrame(width, height, 4, inputRGBA)) {
+        result.error_message =
+            "Frame is too large for the CorridorKey shared memory buffer ("
+            + std::to_string(width) + "x" + std::to_string(height)
+            + " needs " + std::to_string(((size_t)width * height * 16) >> 20)
+            + " MiB, buffer is " + std::to_string(MAX_SHM_SIZE >> 20) + " MiB)";
+        return result;
+    }
 
     // Write alpha hint if provided
     if (alphaHint && params.has_alpha_hint) {
-        m_shmAlphaHint.writeFrame(width, height, 4, alphaHint);
+        if (!m_shmAlphaHint.writeFrame(width, height, 4, alphaHint)) {
+            result.error_message = "Alpha hint frame is too large for the shared memory buffer";
+            return result;
+        }
     }
 
     // Send process request
@@ -251,9 +283,14 @@ FrameResult IPCClient::processFrame(
     result.channels = outC;
     result.success = true;
 
-    // Copy to caller's buffer if provided
+    // Copy to caller's buffer if provided, clamped to what the caller allocated
+    // -- the returned size comes from the backend and may not match.
     if (outputRGBA && !outputData.empty()) {
-        std::memcpy(outputRGBA, outputData.data(), outputData.size() * sizeof(float));
+        size_t copyFloats = outputData.size();
+        if (outputCapacityFloats > 0 && copyFloats > outputCapacityFloats) {
+            copyFloats = outputCapacityFloats;
+        }
+        std::memcpy(outputRGBA, outputData.data(), copyFloats * sizeof(float));
     }
 
     return result;

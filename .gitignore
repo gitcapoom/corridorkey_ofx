@@ -1,5 +1,6 @@
 # Build
 build/
+build_*/
 cmake-build-*/
 *.obj
 *.lib
@@ -40,4 +41,5 @@ Desktop.ini
 # Claude
 .claude/
 release_staging/
+staging_*/
 *.zip

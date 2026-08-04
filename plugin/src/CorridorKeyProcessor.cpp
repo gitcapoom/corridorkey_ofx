@@ -64,7 +64,8 @@ void CorridorKeyProcessor::process()
         width, height,
         m_params,
         alphaHintPtr,
-        outputBuffer.data()
+        outputBuffer.data(),
+        outputBuffer.size()
     );
 
     if (result.success) {
